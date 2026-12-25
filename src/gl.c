@@ -116,8 +116,6 @@ static void set_ctrl_viewport ()
 #define GL_NEAR_PLANE	1.0f
 #define GL_FAR_PLANE	10000000000.0f
 
-static void planet_forget_textures (void);
-
 static void change_vidmode ()
 {
 	const SDL_VideoInfo *info = NULL;
@@ -126,9 +124,7 @@ static void change_vidmode ()
 	/* On some platforms (Windows, macOS) SDL 1.2 creates a new GL context
 	 * on every SDL_SetVideoMode - when the window is resized or goes
 	 * fullscreen - and every texture of the old one is gone. Release ours
-	 * while that context is still current, they get made again when
-	 * needed. */
-	planet_forget_textures ();
+	 * while that context is still current. */
 	if (screen_tex) {
 		glDeleteTextures (1, &screen_tex);
 		screen_tex = 0;
@@ -139,6 +135,8 @@ static void change_vidmode ()
 	assert (info != NULL);
 
 	SDL_GL_SetAttribute (SDL_GL_DOUBLEBUFFER, 1);
+	/* planets are put together in the stencil buffer, see Nu_DrawPlanet */
+	SDL_GL_SetAttribute (SDL_GL_STENCIL_SIZE, 8);
 	/* No depth buffer is requested: the 3D view is drawn with a pure
 	 * painter's algorithm, exactly like the software renderer. See
 	 * draw_3dview. */
@@ -1670,22 +1668,16 @@ void Nu_Draw2DLine (void **data)
  * flying in its atmosphere, and hands us everything the ST renderer uses:
  * position, radius, orientation, lighting vector, the 16 colour table at
  * 0-30(a3) and the planet's surface feature list (continents, seas, ice
- * caps...). planet.c turns the features into maps of the very same XOR'ed
- * colour codes the ST scan converter produces, and we paint them onto the
- * sphere as textures:
+ * caps...).
  *
- * - seen from afar, the planet is a cube sphere with one texture per face;
- * - close to the surface, a single mesh cannot do (see draw_horizon_cap),
- *   so the ground is the cone of directions in which the surface is
- *   visible, textured with a local high resolution patch centred under
- *   the camera. The patch is rasterized from the same outlines, just
- *   subdivided further, so seas and continents are exactly where they
- *   are when seen from space - only with more coast line detail.
- *
- * Lighting is done the way the ST does it: the day/night terminator and
- * the twilight bands are more XOR codes (psurf_light_code), so every point
- * of the surface shows one of the 16 colours of the table - see the light
- * zones below.
+ * The ST scan converts the outlines of the features and of the light bands
+ * into one image, each outline XORing its code into the colour index of
+ * what it encloses. We do just that with the stencil buffer: planet.c turns
+ * the outlines into 2D polygons, split as finely as the screen needs, each
+ * is drawn with GL_INVERT into the stencil bits of its code, and then each
+ * colour is painted where its index came out. No textures are involved,
+ * and the ground under a landed ship is nothing special: it is the same
+ * outlines seen from closer.
  *
  * The atmosphere layers of the model are drawn too, see
  * draw_planet_atmosphere.
@@ -1707,93 +1699,14 @@ struct PlanetPrim {
 	unsigned short atm_col[8];
 };
 
-#define PLANET_FACE_RES		512
-#define PLANET_PATCH_RES	1024
-#define PLANET_FACE_GRID	48
-/* planets whose textures are kept: up to 6*4 face textures each, baked
- * lazily for the faces and light zones actually seen */
-#define PLANET_TEX_CACHE	3
-
-/* Use the textured sphere down to this distance/radius ratio, the ground
- * cone with a local patch below it (horizon 37 degrees away). */
-#define PLANET_CAP_RATIO	1.25
-/* Beyond this ratio we are not in the planet's sky any more: in_atmosphere
- * is derived from this (see Nu_DrawScreen). */
+/* Beyond this distance/radius ratio we are not in the planet's sky any
+ * more: in_atmosphere is derived from this (see Nu_DrawScreen). */
 #define PLANET_SKY_RATIO	2.0
 
-static const double planet_faces[6][3][3] = {
-	/* c, u, v */
-	{ { 1, 0, 0}, { 0, 1, 0}, { 0, 0, 1} },
-	{ {-1, 0, 0}, { 0,-1, 0}, { 0, 0, 1} },
-	{ { 0, 1, 0}, {-1, 0, 0}, { 0, 0, 1} },
-	{ { 0,-1, 0}, { 1, 0, 0}, { 0, 0, 1} },
-	{ { 0, 0, 1}, { 0, 1, 0}, {-1, 0, 0} },
-	{ { 0, 0,-1}, { 0, 1, 0}, { 1, 0, 0} },
-};
-
-/*
- * Light zones.
- *
- * The ST XORs a light code over the feature codes according to the angle
- * to the sun (psurf_light_code): night, the terminator band(s), day. The
- * zone boundaries are small circles of constant cos(sun), i.e. the
- * intersections of the sphere with planes, so rather than baking the
- * lighting into the textures (and baking them again whenever the planet
- * turns) every zone gets its own set of textures, baked once, and is cut
- * out of the geometry exactly (emit_zone_quad).
- */
-#define PLANET_MAX_ZONES	4
-
-struct LightZone {
-	int code;
-	/* cos(sun) range */
-	double lo, hi;
-};
-
-static int planet_zones (int flags, struct LightZone z[PLANET_MAX_ZONES])
-{
-	/* every boundary psurf_light_code may use */
-	static const double b[] = { -2.0, 0.0, 0.125, 0.25, 2.0 };
-	int i, n = 0;
-
-	for (i = 0; i < 4; i++) {
-		int code = psurf_light_code (flags, 0.5 * (b[i] + b[i+1]));
-		if (n && z[n-1].code == code) {
-			z[n-1].hi = b[i+1];
-			continue;
-		}
-		z[n].code = code;
-		z[n].lo = b[i];
-		z[n].hi = b[i+1];
-		n++;
-	}
-	return n;
-}
-
-struct PlanetTex {
-	int used;
-	unsigned int lru;
-	/* key */
-	unsigned int feat_addr, seed;
-	int radius_word, detail;
-	struct PSurf *surf;
-	/* colours all the textures below were baked with */
-	unsigned short table[16];
-
-	unsigned char *face_codes[6];
-	GLuint face_tex[6][PLANET_MAX_ZONES];
-	/* light code each texture holds, -1 if none yet */
-	int face_code[6][PLANET_MAX_ZONES];
-
-	unsigned char *patch_codes;
-	struct PPatch patch;
-	int patch_valid;
-	GLuint patch_tex[PLANET_MAX_ZONES];
-	int patch_code[PLANET_MAX_ZONES];
-};
-
-static struct PlanetTex planet_tex[PLANET_TEX_CACHE];
-static unsigned int planet_tex_clock;
+/* Where the atmosphere discs are emitted: only the *direction* of each
+ * vertex matters, and there is no depth buffer to care about the
+ * distance (see draw_3dview). Any value well inside the frustum will do. */
+#define GROUND_DOME_RADIUS	1.0e6
 
 /* Set while drawing a frame whenever a planet surface is close enough to
  * be the ground under us; drives in_atmosphere (see Nu_DrawScreen). */
@@ -1802,21 +1715,6 @@ static int planet_ground_seen;
 static inline double pdot (const double a[3], const double b[3])
 {
 	return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
-}
-
-/* viewing -> model: A is a rotation, so its inverse is its transpose */
-static void to_model (const struct PlanetPrim *p, const double v[3], double m[3])
-{
-	int i;
-	for (i = 0; i < 3; i++)
-		m[i] = p->A[0][i]*v[0] + p->A[1][i]*v[1] + p->A[2][i]*v[2];
-}
-
-static void to_view (const struct PlanetPrim *p, const double m[3], double v[3])
-{
-	int i;
-	for (i = 0; i < 3; i++)
-		v[i] = p->A[i][0]*m[0] + p->A[i][1]*m[1] + p->A[i][2]*m[2];
 }
 
 /* Direction of the sun, in viewing coordinates. The ST lights the side of
@@ -1832,443 +1730,6 @@ static void planet_sun (const struct PlanetPrim *p, double sun[3])
 		return;
 	}
 	for (i = 0; i < 3; i++) sun[i] = -p->light[i] / len;
-}
-
-/* Turn a patch of feature codes into an RGB texture, for one light zone. */
-static void planet_bake (GLuint tex, const unsigned char *codes, int n, int light_code,
-			 const unsigned short table[16])
-{
-	static unsigned char *rgb;
-	static int rgb_size;
-	unsigned char pal[16][3];
-	unsigned char *o;
-	int i;
-
-	for (i = 0; i < 16; i++) {
-		int r, g, b, idx = ((i << 2) ^ light_code) >> 2;
-		split_rgb444b (table[idx & 15] & 0xfff, &r, &g, &b);
-		pal[i][0] = r; pal[i][1] = g; pal[i][2] = b;
-	}
-	if (rgb_size < n*n*3) {
-		rgb_size = n*n*3;
-		rgb = realloc (rgb, rgb_size);
-	}
-	o = rgb;
-	for (i = 0; i < n*n; i++) {
-		const unsigned char *c = pal[(*codes++ >> 2) & 15];
-		*o++ = c[0];
-		*o++ = c[1];
-		*o++ = c[2];
-	}
-
-	glBindTexture (GL_TEXTURE_2D, tex);
-	glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
-	glTexImage2D (GL_TEXTURE_2D, 0, GL_RGB, n, n, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb);
-	glPixelStorei (GL_UNPACK_ALIGNMENT, 4);
-}
-
-static void planet_new_texture (GLuint *tex)
-{
-	glGenTextures (1, tex);
-	glBindTexture (GL_TEXTURE_2D, *tex);
-	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-#ifdef GL_GENERATE_MIPMAP
-	glTexParameteri (GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
-	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-#else
-	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-#endif
-}
-
-/* Drop every planet texture (see change_vidmode). The parsed surfaces,
- * which live in planet.c, stay. */
-static void planet_forget_textures (void)
-{
-	int i, f;
-
-	for (i = 0; i < PLANET_TEX_CACHE; i++) {
-		struct PlanetTex *t = &planet_tex[i];
-		if (!t->used) continue;
-		for (f = 0; f < 6; f++) {
-			glDeleteTextures (PLANET_MAX_ZONES, t->face_tex[f]);
-			free (t->face_codes[f]);
-		}
-		glDeleteTextures (PLANET_MAX_ZONES, t->patch_tex);
-		free (t->patch_codes);
-		memset (t, 0, sizeof (*t));
-	}
-}
-
-static void planet_face_patch (int f, struct PPatch *pt)
-{
-	memcpy (pt->c, planet_faces[f][0], sizeof (pt->c));
-	memcpy (pt->u, planet_faces[f][1], sizeof (pt->u));
-	memcpy (pt->v, planet_faces[f][2], sizeof (pt->v));
-	pt->half = 1.0;
-	pt->n = PLANET_FACE_RES;
-}
-
-static void planet_forget_colours (struct PlanetTex *t)
-{
-	int f, z;
-	for (z = 0; z < PLANET_MAX_ZONES; z++) {
-		for (f = 0; f < 6; f++) t->face_code[f][z] = -1;
-		t->patch_code[z] = -1;
-	}
-}
-
-static struct PlanetTex *planet_get_tex (const struct PlanetPrim *p)
-{
-	struct PlanetTex *t, *victim = NULL;
-	int i, z;
-
-	for (i = 0; i < PLANET_TEX_CACHE; i++) {
-		t = &planet_tex[i];
-		if (t->used && t->feat_addr == p->feat_addr && t->seed == p->seed &&
-		    t->radius_word == p->radius_word && t->detail == p->detail) {
-			t->lru = ++planet_tex_clock;
-			if (memcmp (t->table, p->table, sizeof (t->table))) {
-				memcpy (t->table, p->table, sizeof (t->table));
-				planet_forget_colours (t);
-			}
-			return t;
-		}
-		if (!victim || !t->used || (victim->used && t->lru < victim->lru))
-			victim = t;
-	}
-
-	t = victim;
-	if (!t->used) {
-		for (i = 0; i < 6; i++) {
-			for (z = 0; z < PLANET_MAX_ZONES; z++)
-				planet_new_texture (&t->face_tex[i][z]);
-			t->face_codes[i] = malloc (PLANET_FACE_RES * PLANET_FACE_RES);
-		}
-		for (z = 0; z < PLANET_MAX_ZONES; z++)
-			planet_new_texture (&t->patch_tex[z]);
-		t->patch_codes = malloc (PLANET_PATCH_RES * PLANET_PATCH_RES);
-		t->used = 1;
-	}
-	t->lru = ++planet_tex_clock;
-	t->feat_addr = p->feat_addr;
-	t->seed = p->seed;
-	t->radius_word = p->radius_word;
-	t->detail = p->detail;
-	memcpy (t->table, p->table, sizeof (t->table));
-	t->surf = psurf_get (p->feat_addr, p->seed, p->radius_word, p->detail);
-	for (i = 0; i < 6; i++) {
-		struct PPatch pt;
-		planet_face_patch (i, &pt);
-		psurf_raster (t->surf, &pt, t->face_codes[i]);
-	}
-	t->patch_valid = 0;
-	planet_forget_colours (t);
-	return t;
-}
-
-/* The texture of cube face f (or of the local patch, f == -1) for light
- * zone slot z, baked on first use. */
-static GLuint planet_zone_texture (struct PlanetTex *t, int f, int z, int light_code)
-{
-	if (f < 0) {
-		if (t->patch_code[z] != light_code) {
-			planet_bake (t->patch_tex[z], t->patch_codes, t->patch.n, light_code, t->table);
-			t->patch_code[z] = light_code;
-		}
-		return t->patch_tex[z];
-	}
-	if (t->face_code[f][z] != light_code) {
-		planet_bake (t->face_tex[f][z], t->face_codes[f], PLANET_FACE_RES, light_code, t->table);
-		t->face_code[f][z] = light_code;
-	}
-	return t->face_tex[f][z];
-}
-
-/* Make sure the local patch covers the whole visible ground: the cap of
- * half angle 'horizon' around model direction 'down' (from the planet
- * centre to the point under the camera). */
-static void planet_update_patch (struct PlanetTex *t, const double down[3], double horizon)
-{
-	double want = tan (horizon * 1.25 + 1e-6);
-	int z;
-
-	if (horizon * 1.25 > 1.2) want = tan (1.2);
-	if (t->patch_valid) {
-		double cover = atan (t->patch.half);
-		double moved = acos (fmin (1.0, pdot (down, t->patch.c)));
-		/* still on the patch, and not zoomed in so much that it has got
-		 * too coarse? */
-		if (moved + horizon < 0.98 * cover && t->patch.half < 3.0 * want)
-			return;
-	}
-
-	{
-		double *c = t->patch.c, *u = t->patch.u, *v = t->patch.v, l;
-		memcpy (c, down, 3 * sizeof (double));
-		/* any orthonormal frame will do */
-		if (fabs (c[0]) < 0.6) { u[0] = 0.0; u[1] = c[2]; u[2] = -c[1]; }
-		else { u[0] = -c[2]; u[1] = 0.0; u[2] = c[0]; }
-		l = sqrt (pdot (u, u));
-		u[0] /= l; u[1] /= l; u[2] /= l;
-		v[0] = c[1]*u[2] - c[2]*u[1];
-		v[1] = c[2]*u[0] - c[0]*u[2];
-		v[2] = c[0]*u[1] - c[1]*u[0];
-	}
-	t->patch.half = want;
-	t->patch.n = PLANET_PATCH_RES;
-	psurf_raster (t->surf, &t->patch, t->patch_codes);
-	t->patch_valid = 1;
-	for (z = 0; z < PLANET_MAX_ZONES; z++) t->patch_code[z] = -1;
-}
-
-/* A vertex of the planet surface: position (68k viewing coordinates),
- * texture coordinates and cos(sun) of the surface there. */
-struct PVert {
-	double p[3], t[2], c;
-};
-
-/* Keep the part of a polygon with lo <= c (sign 1) or c <= hi (sign -1).
- * c is (p - centre).sun / R, an affine function of the position, so
- * interpolating it linearly along the edges cuts along the exact plane of
- * the zone boundary. */
-static int clip_poly (const struct PVert *in, int n, struct PVert *out, double lim, double sign)
-{
-	int i, k, m = 0;
-
-	for (i = 0; i < n; i++) {
-		const struct PVert *a = &in[i], *b = &in[(i+1) % n];
-		double da = sign * (a->c - lim), db = sign * (b->c - lim);
-
-		if (da >= 0.0) out[m++] = *a;
-		if ((da >= 0.0) != (db >= 0.0)) {
-			double f = da / (da - db);
-			struct PVert *o = &out[m++];
-			for (k = 0; k < 3; k++) o->p[k] = a->p[k] + f * (b->p[k] - a->p[k]);
-			o->t[0] = a->t[0] + f * (b->t[0] - a->t[0]);
-			o->t[1] = a->t[1] + f * (b->t[1] - a->t[1]);
-			o->c = lim;
-		}
-	}
-	return m;
-}
-
-/* 68k viewing coordinates -> GL eye coordinates */
-static inline void planet_vertex (const double v[3])
-{
-	glVertex3d (v[0], v[1], -v[2]);
-}
-
-/* Draw the part of quad a b c d (in that order) that lies in the zone. */
-static void emit_zone_quad (const struct LightZone *z, const struct PVert *a, const struct PVert *b,
-			    const struct PVert *c, const struct PVert *d)
-{
-	struct PVert q[4], t1[8], t2[12];
-	const struct PVert *v = q;
-	double lo = fmin (fmin (a->c, b->c), fmin (c->c, d->c));
-	double hi = fmax (fmax (a->c, b->c), fmax (c->c, d->c));
-	int n = 4, i;
-
-	if (hi < z->lo || lo > z->hi) return;
-	q[0] = *a; q[1] = *b; q[2] = *c; q[3] = *d;
-	if (lo < z->lo) {
-		n = clip_poly (v, n, t1, z->lo, 1.0);
-		v = t1;
-	}
-	if (hi > z->hi) {
-		n = clip_poly (v, n, t2, z->hi, -1.0);
-		v = t2;
-	}
-	if (n < 3) return;
-	glBegin (GL_POLYGON);
-	for (i = 0; i < n; i++) {
-		glTexCoord2dv (v[i].t);
-		planet_vertex (v[i].p);
-	}
-	glEnd ();
-}
-
-/* The whole planet, seen from a distance: a cube sphere. */
-static void draw_planet_sphere (struct PlanetTex *t, const struct PlanetPrim *p, const double sun[3],
-				const struct LightZone *zones, int nzones)
-{
-	static struct PVert v[PLANET_FACE_GRID+1][PLANET_FACE_GRID+1];
-	static char front[PLANET_FACE_GRID][PLANET_FACE_GRID];
-	int f, i, j, k, z;
-
-	for (f = 0; f < 6; f++) {
-		const double (*F)[3] = planet_faces[f];
-		static double dir[PLANET_FACE_GRID+1][PLANET_FACE_GRID+1][3];
-		int any = 0;
-
-		for (j = 0; j <= PLANET_FACE_GRID; j++) {
-			double y = -1.0 + 2.0 * j / PLANET_FACE_GRID;
-			for (i = 0; i <= PLANET_FACE_GRID; i++) {
-				double x = -1.0 + 2.0 * i / PLANET_FACE_GRID;
-				double m[3], l;
-				for (k = 0; k < 3; k++) m[k] = F[0][k] + x*F[1][k] + y*F[2][k];
-				l = sqrt (pdot (m, m));
-				for (k = 0; k < 3; k++) m[k] /= l;
-				to_view (p, m, dir[j][i]);
-				for (k = 0; k < 3; k++) v[j][i].p[k] = p->centre[k] + p->R * dir[j][i][k];
-				v[j][i].t[0] = 0.5 * (x + 1.0);
-				v[j][i].t[1] = 0.5 * (y + 1.0);
-				v[j][i].c = pdot (dir[j][i], sun);
-			}
-		}
-		/* no depth buffer: drop the far side by hand. A cell faces us
-		 * when the camera (origin) is above its tangent plane. */
-		for (j = 0; j < PLANET_FACE_GRID; j++) {
-			for (i = 0; i < PLANET_FACE_GRID; i++) {
-				double n[3];
-				for (k = 0; k < 3; k++)
-					n[k] = dir[j][i][k] + dir[j][i+1][k] + dir[j+1][i][k] + dir[j+1][i+1][k];
-				front[j][i] = pdot (p->centre, n) + p->R * sqrt (pdot (n, n)) < 0.0;
-				any |= front[j][i];
-			}
-		}
-		if (!any) continue;
-
-		for (z = 0; z < nzones; z++) {
-			int bound = 0;
-			for (j = 0; j < PLANET_FACE_GRID; j++) {
-				for (i = 0; i < PLANET_FACE_GRID; i++) {
-					double lo, hi;
-					if (!front[j][i]) continue;
-					lo = fmin (fmin (v[j][i].c, v[j][i+1].c), fmin (v[j+1][i].c, v[j+1][i+1].c));
-					hi = fmax (fmax (v[j][i].c, v[j][i+1].c), fmax (v[j+1][i].c, v[j+1][i+1].c));
-					if (hi < zones[z].lo || lo > zones[z].hi) continue;
-					if (!bound) {
-						glBindTexture (GL_TEXTURE_2D, planet_zone_texture (t, f, z, zones[z].code));
-						bound = 1;
-					}
-					emit_zone_quad (&zones[z], &v[j][i], &v[j][i+1], &v[j+1][i+1], &v[j+1][i]);
-				}
-			}
-		}
-	}
-}
-
-/*
- * The ground, when the camera is near the surface.
- *
- * A fixed sphere mesh cannot do that job: at an altitude of a few
- * thousandths of the planet radius the entire visible surface falls
- * inside a single cell of the mesh, whose chord passes underneath the
- * camera. So we tessellate the *cone of directions in which the surface
- * is visible*, rather than a patch of surface positioned in space.
- * Tessellating the visible spherical cap itself, out to the tangent
- * horizon at acos(R/d), collapses to a single point when landed (d == R),
- * and its vertices centre + R*n are a difference of two quantities of
- * magnitude R, pure cancellation once cast to float. The direction cone
- * has neither problem - see theta_max below - and the vertex along each
- * direction is placed at the exact ray/sphere hit, computed in double
- * relative to the camera. Rings are concentrated towards the horizon,
- * where the silhouette needs the resolution.
- *
- * Every vertex knows exactly which point of the surface it shows, which
- * gives its coordinates in the local surface patch texture.
- */
-#define HORIZON_CAP_RINGS	64
-#define HORIZON_CAP_SLICES	64
-
-/* Closest distance a ground vertex is emitted at: right under a landed
- * ship the surface is closer than the near plane. Only the direction of
- * such a vertex matters. */
-#define GROUND_MIN_DIST		16.0
-
-/* Where the atmosphere discs are emitted: only the *direction* of each
- * vertex matters, and there is no depth buffer to care about the
- * distance (see draw_3dview). Any value well inside the frustum will do. */
-#define GROUND_DOME_RADIUS	1.0e6
-
-static void draw_horizon_cap (struct PlanetTex *t, const struct PlanetPrim *p, double d,
-			      const double sun[3], const struct LightZone *zones, int nzones)
-{
-	static struct PVert v[HORIZON_CAP_RINGS+1][HORIZON_CAP_SLICES+1];
-	double up[3], e1[3], e2[3];
-	double theta_max, dot, len;
-	int i, j, k, z;
-
-	/* 'up' points from the planet centre towards the camera (origin) */
-	up[0] = -p->centre[0]/d;
-	up[1] = -p->centre[1]/d;
-	up[2] = -p->centre[2]/d;
-
-	/* any axis not parallel to 'up', made orthonormal to it */
-	if (fabs (up[0]) < 0.9) {
-		e1[0] = 1.0; e1[1] = 0.0; e1[2] = 0.0;
-	} else {
-		e1[0] = 0.0; e1[1] = 1.0; e1[2] = 0.0;
-	}
-	dot = pdot (up, e1);
-	for (k = 0; k < 3; k++) e1[k] -= up[k]*dot;
-	len = sqrt (pdot (e1, e1));
-	for (k = 0; k < 3; k++) e1[k] /= len;
-
-	/* e2 = up x e1 */
-	e2[0] = up[1]*e1[2] - up[2]*e1[1];
-	e2[1] = up[2]*e1[0] - up[0]*e1[2];
-	e2[2] = up[0]*e1[1] - up[1]*e1[0];
-
-	/* Half-angle of the cone of directions that actually hit the surface.
-	 *
-	 * This is NOT acos(R/d), the angular radius of the visible cap seen
-	 * from the planet centre, which collapses to 0 when landed (d == R).
-	 * Seen from the camera the very same surface is a cone of half-angle
-	 * asin(R/d), which is perfectly behaved: at d == R it is exactly 90
-	 * degrees, i.e. the ground fills everything below the true
-	 * horizontal, which is what standing on a planet looks like. */
-	theta_max = asin (p->R/d > 1.0 ? 1.0 : p->R/d);
-
-	for (i = 0; i <= HORIZON_CAP_RINGS; i++) {
-		double f = (double) i / HORIZON_CAP_RINGS;
-		/* denser towards theta_max, i.e. towards the horizon line */
-		double th = theta_max * (1.0 - (1.0-f)*(1.0-f));
-		double ct = cos (th), st = sin (th);
-		/* Exact ray/sphere hit distance along the ring. Kept in double:
-		 * it is a difference of quantities of magnitude R, which float
-		 * cannot resolve for planet-sized radii. */
-		double disc = p->R*p->R - d*d*st*st, l;
-
-		if (disc < 0.0) disc = 0.0;
-		l = d*ct - sqrt (disc);
-
-		for (j = 0; j <= HORIZON_CAP_SLICES; j++) {
-			double a = 2.0*M_PI*(double) j / HORIZON_CAP_SLICES;
-			double ca = cos (a), sa = sin (a);
-			double dir[3], n[3], m[3], cm;
-
-			for (k = 0; k < 3; k++) {
-				/* -up is 'down', towards the planet centre */
-				dir[k] = -up[k]*ct + (e1[k]*ca + e2[k]*sa)*st;
-				n[k] = (l*dir[k] - p->centre[k]) / p->R;
-				v[i][j].p[k] = dir[k] * (l > GROUND_MIN_DIST ? l : GROUND_MIN_DIST);
-			}
-			/* from the emitted position, so the zone cuts stay affine */
-			v[i][j].c = (pdot (v[i][j].p, sun) - pdot (p->centre, sun)) / p->R;
-			to_model (p, n, m);
-			cm = pdot (m, t->patch.c);
-			if (cm < 1e-6) cm = 1e-6;
-			v[i][j].t[0] = 0.5 + 0.5 * pdot (m, t->patch.u) / (cm * t->patch.half);
-			v[i][j].t[1] = 0.5 + 0.5 * pdot (m, t->patch.v) / (cm * t->patch.half);
-		}
-	}
-
-	/* The cap is an open, convex surface: every screen pixel it covers is
-	 * covered exactly once, so face culling is unnecessary here. */
-	glDisable (GL_CULL_FACE);
-
-	for (z = 0; z < nzones; z++) {
-		glBindTexture (GL_TEXTURE_2D, planet_zone_texture (t, -1, z, zones[z].code));
-		/* Walk the rings from the horizon inwards, i.e. far to near:
-		 * there is no depth buffer (see draw_3dview), so anything that
-		 * could overlap must be emitted back to front. */
-		for (i = HORIZON_CAP_RINGS - 1; i >= 0; i--)
-			for (j = 0; j < HORIZON_CAP_SLICES; j++)
-				emit_zone_quad (&zones[z], &v[i][j], &v[i][j+1], &v[i+1][j+1], &v[i+1][j]);
-	}
 }
 
 /*
@@ -2332,14 +1793,15 @@ static void planet_read_atmosphere (struct PlanetPrim *p, int model, int a3, int
 }
 
 #define ATMOSPHERE_RINGS	24
-#define ATMOSPHERE_SLICES	64
+#define ATMOSPHERE_SLICES	360
 
 static void draw_planet_atmosphere (const struct PlanetPrim *p, double d)
 {
 	double down[3], e1[3], e2[3], dot, len, theta_p;
 	int l, i, j, k;
 
-	if (!p->natm) return;
+	/* filled discs would hide the outlines in wireframe */
+	if (!p->natm || use_renderer == R_GLWIRE) return;
 	theta_p = asin (p->R/d > 1.0 ? 1.0 : p->R/d);
 	for (k = 0; k < 3; k++) down[k] = p->centre[k]/d;
 	if (fabs (down[0]) < 0.9) { e1[0] = 1.0; e1[1] = 0.0; e1[2] = 0.0; }
@@ -2413,7 +1875,6 @@ void Nu_PutPlanet ()
 		/* lighting vector, -198(a6) */
 		p.light[i] = (double) STMemory_ReadWord (a1 + 2*i);
 	}
-	p.R = (double) (unsigned int) GetReg (REG_D0);
 
 	/* the object rotation matrix at -36(a6): the ST computes viewing
 	 * x as M0*x + M3*y + M6*z (L3d452_PlanetFeatureLoop) */
@@ -2425,6 +1886,15 @@ void Nu_PutPlanet ()
 	/* the planet object's random seed (L3d3f0) */
 	p.seed = STMemory_ReadLong (STMemory_ReadLong (a6 - 212) + 118);
 	p.radius_word = (STMemory_ReadLong (model - 4) >> 16) & 0xffff;
+	/* The radius we are given (d0, planet_rad) went through the ST's 16
+	 * bit projection and lost its low bits: close to the ground it can be
+	 * off by a kilometre, enough to lose the horizon. Work it out again
+	 * from the model, like l3cdd8: radius word << (scale + 7), 256 times
+	 * too big. */
+	if (p.radius_word)
+		p.R = ldexp (p.radius_word, STMemory_ReadWord (a6 - 208) - 8);
+	else
+		p.R = (double) (unsigned int) GetReg (REG_D0);
 	/* the fractal coast lines depend on it: keep them the same whatever
 	 * --detail-boost says (see Call_DetailBoost) */
 	{
@@ -2455,23 +1925,30 @@ void Nu_PutPlanet ()
 	}
 }
 
-/* De-quantize the radius.
+/*
+ * The radius to draw a planet with, from its real one and our distance to
+ * its centre.
  *
- * planet_rad (fe2.s L3ce38) is rebuilt as
- *	asr.l d5,d0 ... asl.l d4,d0
- * so its low d4 bits are gone: what we get is a multiple of 2^d4 and the
- * true radius lies somewhere in [R, R + 2^d4). Landed on Mars that is a
- * step of 131072, while the whole apparent "altitude" fits inside a single
- * quantization step. So recover the step from the trailing zero bits and
- * pick the value of the interval that is still physically possible: we can
- * never be below the surface, so clamp to d. */
-static void planet_fix_radius (struct PlanetPrim *p, double d)
+ * Starports do not stand on the sphere of the planet model but somewhat
+ * above it (900 metres on Mars): drawn as is, there would be sky between
+ * the ground and the foot of the hills. The ST has the same trouble, and
+ * when the camera is lower than about 0.2% of the radius (l3cfca: d^2 - R^2
+ * under 2^-8 R^2) it raises the surface to just below the camera. Do that
+ * too, but little by little from there down, so that nothing jumps.
+ */
+#define PLANET_LOW		(1.0 / 256.0)
+
+static double planet_ground_radius (double R, double d)
 {
-	unsigned int q = (unsigned int) p->R;
-	double step = 1.0;
-	while (q && !(q & 1)) { q >>= 1; step *= 2.0; }
-	if (p->R + step > d) p->R = d;
-	else p->R += step;
+	double q = (d*d - R*R) / (R*R);
+
+	if (q < PLANET_LOW) {
+		double f = q > 0.0 ? q / PLANET_LOW : 0.0;
+		q = PLANET_LOW * f*f*f;
+		/* keep a horizon, a couple of metres away from it all */
+		if (q < 1e-6) q = 1e-6;
+	}
+	return d / sqrt (1.0 + q);
 }
 
 /* The atmosphere layers, in their own znode: see Nu_PutPlanet. */
@@ -2484,27 +1961,79 @@ void Nu_DrawAtmosphere (void **data)
 	*data += sizeof (p);
 	d = sqrt (pdot (p.centre, p.centre));
 	if (p.R <= 0.0 || d <= 0.0) return;
-	planet_fix_radius (&p, d);
+	p.R = planet_ground_radius (p.R, d);
 	glDisable (GL_LIGHTING);
 	glDisable (GL_CULL_FACE);
 	glShadeModel (GL_SMOOTH);
 	draw_planet_atmosphere (&p, d);
 }
 
+/* the codes (see planet.c) go into this many stencil bits, >> 2 */
+#define PLANET_CODE_BITS	0xf
+
+/* one bit for every colour index the outlines drawn so far can give */
+static unsigned int planet_indices;
+
+static void planet_polygon (const float (*xy)[2], int n, GLenum mode)
+{
+	int i;
+
+	glBegin (mode);
+	for (i = 0; i < n; i++) glVertex2fv (xy[i]);
+	glEnd ();
+}
+
+/* An outline of any shape, drawn as a fan from any point, covers what it
+ * encloses an odd number of times and everything else an even number. */
+static void planet_invert_loop (int code, const float (*xy)[2], int n)
+{
+	unsigned int with = 0;
+	int i;
+
+	code = (code >> 2) & PLANET_CODE_BITS;
+	for (i = 0; i < 16; i++)
+		if (planet_indices & (1u << i)) with |= 1u << (i ^ code);
+	planet_indices |= with;
+
+	glStencilMask (code);
+	planet_polygon (xy, n, GL_TRIANGLE_FAN);
+}
+
+/* the visible disc is convex */
+static void planet_fill_loop (int code, const float (*xy)[2], int n)
+{
+	planet_polygon (xy, n, GL_TRIANGLE_FAN);
+}
+
+static void planet_wire_loop (int code, const float (*xy)[2], int n)
+{
+	planet_polygon (xy, n, GL_LINE_LOOP);
+}
+
+static void planet_colour (const struct PlanetPrim *p, int index)
+{
+	int r, g, b;
+
+	split_rgb444b (p->table[index & 15] & 0xfff, &r, &g, &b);
+	glColor3ub (r, g, b);
+}
+
 void Nu_DrawPlanet (void **data)
 {
 	struct PlanetPrim p;
-	struct PlanetTex *t;
-	struct LightZone zones[PLANET_MAX_ZONES];
-	double d, sun[3];
-	int nzones;
+	struct PSurf *surf;
+	struct PView v;
+	GLdouble proj[16];
+	GLint vp[4], stencil_bits = 0;
+	double d;
+	int base, i;
 
 	memcpy (&p, *data, sizeof (p));
 	*data += sizeof (p);
 
 	d = sqrt (pdot (p.centre, p.centre));
 	if (p.R <= 0.0 || d <= 0.0) return;
-	planet_fix_radius (&p, d);
+	p.R = planet_ground_radius (p.R, d);
 
 	/* We are close enough to a planet that its surface is the ground
 	 * under us - that is exactly the condition for the sky backdrop too,
@@ -2512,29 +2041,73 @@ void Nu_DrawPlanet (void **data)
 	 * the next frame. */
 	if (d < p.R * PLANET_SKY_RATIO) planet_ground_seen = 1;
 
-	t = planet_get_tex (&p);
-	planet_sun (&p, sun);
-	nzones = planet_zones (p.flags, zones);
+	surf = psurf_get (p.feat_addr, p.seed, p.radius_word, p.detail);
+
+	glGetDoublev (GL_PROJECTION_MATRIX, proj);
+	glGetIntegerv (GL_VIEWPORT, vp);
+	memcpy (v.centre, p.centre, sizeof (v.centre));
+	memcpy (v.A, p.A, sizeof (v.A));
+	v.R = p.R;
+	planet_sun (&p, v.sun);
+	v.flags = p.flags;
+	v.tx = 1.0 / proj[0];
+	v.ty = 1.0 / proj[5];
+	v.focal = 0.5 * vp[3] / v.ty;
 
 	glDisable (GL_LIGHTING);
 	glDisable (GL_CULL_FACE);
-	glShadeModel (GL_SMOOTH);
+	glShadeModel (GL_FLAT);
 
-	glEnable (GL_TEXTURE_2D);
-	glTexEnvi (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-	glColor3f (1.0f, 1.0f, 1.0f);
+	/* the polygons are already projected */
+	glMatrixMode (GL_PROJECTION);
+	glPushMatrix ();
+	glLoadIdentity ();
+	glOrtho (-v.tx, v.tx, -v.ty, v.ty, -1, 1);
+	glMatrixMode (GL_MODELVIEW);
+	glPushMatrix ();
+	glLoadIdentity ();
 
-	if (d < p.R * PLANET_CAP_RATIO) {
-		double up[3] = { -p.centre[0]/d, -p.centre[1]/d, -p.centre[2]/d };
-		double down[3];
-		to_model (&p, up, down);
-		planet_update_patch (t, down, acos (p.R/d > 1.0 ? 1.0 : p.R/d));
-		draw_horizon_cap (t, &p, d, sun, zones, nzones);
+	glGetIntegerv (GL_STENCIL_BITS, &stencil_bits);
+	if (use_renderer == R_GLWIRE) {
+		planet_colour (&p, 0);
+		psurf_disc (&v, planet_wire_loop);
+		psurf_outlines (surf, &v, planet_wire_loop);
+	} else if (stencil_bits < 4) {
+		static int warned;
+		if (!warned++) fprintf (stderr, "No stencil buffer: planets will be plain\n");
+		planet_colour (&p, 0);
+		psurf_disc (&v, planet_fill_loop);
 	} else {
-		draw_planet_sphere (t, &p, sun, zones, nzones);
+		/* work out the colour index of every pixel */
+		glEnable (GL_STENCIL_TEST);
+		glStencilMask (~0u);
+		glClearStencil (0);
+		glClear (GL_STENCIL_BUFFER_BIT);
+		glColorMask (GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+		glStencilFunc (GL_ALWAYS, 0, ~0u);
+		glStencilOp (GL_INVERT, GL_INVERT, GL_INVERT);
+		planet_indices = 1;
+		base = psurf_outlines (surf, &v, planet_invert_loop) >> 2;
+
+		/* and paint them */
+		glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glStencilMask (0);
+		glStencilOp (GL_KEEP, GL_KEEP, GL_KEEP);
+		for (i = 0; i < 16; i++) {
+			if (!(planet_indices & (1u << i))) continue;
+			glStencilFunc (GL_EQUAL, i, PLANET_CODE_BITS);
+			planet_colour (&p, i ^ base);
+			psurf_disc (&v, planet_fill_loop);
+		}
+		glDisable (GL_STENCIL_TEST);
+		glStencilMask (~0u);
 	}
 
-	glDisable (GL_TEXTURE_2D);
+	glMatrixMode (GL_PROJECTION);
+	glPopMatrix ();
+	glMatrixMode (GL_MODELVIEW);
+	glPopMatrix ();
+	glShadeModel (GL_SMOOTH);
 }
 
 void Nu_PutCircle ()
@@ -2945,7 +2518,7 @@ static void set_gl_clear_col (int rgb)
  * bne.s l385c0), and the full width spans the software renderer uses for
  * the sky bands (Call_FillLine) are never issued. The flat sky colour left
  * by glClear(MainRGBPalette[fe2_bgcol]) is all we get, so the ground has to
- * come from the planet primitive itself - see draw_ground_dome.
+ * come from the planet primitive itself - see Nu_DrawPlanet.
  */
 
 void Nu_DrawScreen ()

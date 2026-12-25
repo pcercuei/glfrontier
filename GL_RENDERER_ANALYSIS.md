@@ -149,31 +149,32 @@ milieu le long des axes du modèle, tiré d'un générateur seedé par l'objet
 déplacement d'un milieu ne dépend donc que de sa position dans l'arbre de
 subdivision, pas de la profondeur atteinte (qui, elle, dépend de la vue).
 
-**Ce que fait le renderer GL maintenant** :
+**Ce que fait le renderer GL maintenant** : la même chose que le ST, en
+géométrie, sans aucune texture.
 
 - `fe2.s` passe à `Nu_PutPlanet` l'adresse de la liste d'éléments
   (`planet_features`), celle du modèle (`planet_model`) et les niveaux de
   détail ; `a3` pointe toujours sur la table de couleurs.
-- [src/planet.c](src/planet.c) décode la liste et rastérise les codes XOR
-  sur n'importe quel patch gnomonique de la sphère (où les arcs de grand
-  cercle sont des segments), en reproduisant exactement le générateur
-  aléatoire et les déplacements fractals du jeu, subdivisés jusqu'à la
-  résolution du patch.
-- Vue de l'espace : sphère-cube avec une texture par face (512²).
-- Près du sol (d < 1,25 R) : le « dôme » des directions qui touchent la
-  surface, texturé par un patch local 1024² centré sous la caméra,
-  rastérisé à partir des mêmes contours (juste plus subdivisés) : mers et
-  continents sont exactement au même endroit que vus de l'espace, avec
-  plus de détail de côte.
-- Éclairage : une texture par zone de lumière (nuit / pénombres / jour),
-  cuite une fois ; chaque zone est découpée exactement dans la géométrie
-  (les limites des zones sont des plans), d'où des bandes nettes comme sur
-  ST, sans recuisson quand la planète tourne.
+- [src/planet.c](src/planet.c) décode la liste une fois par planète puis, à
+  chaque image, parcourt les contours en espace caméra : chaque arête est
+  subdivisée, avec le générateur aléatoire et les déplacements fractals du
+  jeu, jusqu'à ce que ses morceaux fassent environ un pixel. Les contours
+  sont coupés à l'horizon, projetés et découpés à l'écran.
+- `Nu_DrawPlanet` les combine dans le **stencil buffer** : chaque contour
+  inverse les bits de son code (`GL_INVERT`), ce qui est exactement le XOR
+  du ST, puis chaque couleur est peinte là où son index apparaît. Le
+  terminateur et les bandes de pénombre sont des contours comme les autres.
+- Le sol sous un vaisseau posé n'est pas un cas particulier : ce sont les
+  mêmes contours, vus de plus près.
+- Le rayon est recalculé exactement depuis le modèle (celui du jeu a perdu
+  ses bits de poids faible). Les astroports étant posés un peu au-dessus de
+  la sphère du modèle, la surface est remontée progressivement vers la
+  caméra sous 0,2 % du rayon (`planet_ground_radius`) ; le ST le fait aussi,
+  d'un coup (`l3cfca`).
 - Les couches d'atmosphère du modèle sont dessinées : liseré autour de la
   planète vue de près, bandes de ciel au-dessus de l'horizon au sol.
 
-Vérifié contre le renderer logiciel sur l'intro (planète avec continent,
-terminateur, liseré) et posé sur Merlin (bandes de ciel).
+En mode fil de fer (Ctrl-E) on voit directement les contours.
 
 ### 6b. Marquages au sol des astroports invisibles (corrigé)
 
@@ -254,7 +255,7 @@ explicitement comme non résolu par l'auteur d'origine.
 4. **Réactiver/corriger la rotation de `Nu_DrawOval`**.
 5. Fuite mémoire de `combineCallback` — à corriger si des sessions de jeu
    longues sont un cas d'usage visé.
-6. ~~Ajout de texture(s) planète pour `Nu_DrawPlanet`~~ — fait, voir le
+6. ~~Surface des planètes dans `Nu_DrawPlanet`~~ — fait, voir le
    point 6.
 
 Dis-moi lesquels tu veux que je corrige en premier (je recommande de
