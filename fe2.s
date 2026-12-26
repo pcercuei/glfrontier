@@ -31412,6 +31412,11 @@ L4b412:
 		move.w	#$f7,d0
 		bra.s	l4b518
 	l4b514:	jsr	A5_GetAsciiKey2(a5)
+		* Never push this one back (see l4b624). The time since the click,
+		* in d1, was used for that, but it is still 0 when this view comes
+		* up in the same vblank as the click on its icon: the click was
+		* then handled twice, and brought back the galactic map.
+		moveq	#1,d1
 	l4b518:	cmpi.b	#$80,d0
 		bne.s	l4b56c
 		movem.w	A6_mouse_abs_x(a6),d1-2
