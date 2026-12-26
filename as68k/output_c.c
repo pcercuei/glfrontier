@@ -104,6 +104,116 @@ FILE *c_out2; /* writing functions here */
 /* useless stats */
 static int num_funcs;
 
+/*
+ * Function bodies.
+ *
+ * Every instruction becomes a call to a function, but more than half of
+ * them say exactly the same thing as another. So each body is kept in
+ * memory, written out only once, and named after a hash of its text rather
+ * than after its address: adding an instruction to the source then leaves
+ * all the other functions, and the files they are in, as they were.
+ *
+ * When the call is written its body is not known yet (it depends on the
+ * next instruction, see next_op_type), so the calls are first written with
+ * the address, __F1234, and get their final name in c_end.
+ */
+struct Body {
+	unsigned long long hash;
+	char *text;
+	/* uses the address of a label, which any change can move */
+	int uses_labels;
+	struct Body *next;
+};
+/* gen/f0.c... for those that do not, gen/labels.c for those that do */
+#define NUM_FUNC_FILES	8
+#define BODY_BUCKETS	8192
+static struct Body *body_buckets[BODY_BUCKETS];
+static int num_bodies;
+
+/* the body called at each address */
+#define MAX_CALL_ADR	0x100000
+static struct Body *call_body[MAX_CALL_ADR];
+
+/* the body being generated goes here, a scratch file */
+#define BODY_TMP	".body.tmp"
+static FILE *body_tmp;
+
+static struct Body *intern_body (const char *text)
+{
+	unsigned long long h = 14695981039346656037ULL;
+	const unsigned char *c;
+	struct Body *b;
+
+	/* FNV-1a */
+	for (c = (const unsigned char *) text; *c; c++) h = (h ^ *c) * 1099511628211ULL;
+
+	for (b = body_buckets[h % BODY_BUCKETS]; b; b = b->next) {
+		if (b->hash != h) continue;
+		if (strcmp (b->text, text) == 0) return b;
+		fprintf (stderr, "Error: two different functions have the same hash.\n");
+		exit (-1);
+	}
+	b = malloc (sizeof (*b));
+	b->hash = h;
+	b->text = strdup (text);
+	b->uses_labels = strstr (text, "__D") != NULL;
+	b->next = body_buckets[h % BODY_BUCKETS];
+	body_buckets[h % BODY_BUCKETS] = b;
+	num_bodies++;
+	return b;
+}
+
+static int cmp_bodies (const void *a, const void *b)
+{
+	unsigned long long ha = (*(struct Body * const *) a)->hash;
+	unsigned long long hb = (*(struct Body * const *) b)->hash;
+	return (ha > hb) - (ha < hb);
+}
+
+/* all of them in a stable order */
+static struct Body **sorted_bodies ()
+{
+	struct Body **all = malloc ((num_bodies + 1) * sizeof (*all)), *b;
+	int i, n = 0;
+
+	for (i = 0; i < BODY_BUCKETS; i++)
+		for (b = body_buckets[i]; b; b = b->next) all[n++] = b;
+	qsort (all, n, sizeof (*all), cmp_bodies);
+	return all;
+}
+
+static FILE *open_func_file (const char *name)
+{
+	FILE *f = fopen (name, "w");
+	if (f == NULL) {
+		fprintf (stderr, "Error: Cannot open %s for writing.\n", name);
+		exit (-1);
+	}
+	fprintf (f, "#include \"../host.h\"\n");
+	return f;
+}
+
+static void write_functions (struct Body **all)
+{
+	FILE *files[NUM_FUNC_FILES], *labels;
+	char buf[64];
+	int i;
+
+	for (i = 0; i < NUM_FUNC_FILES; i++) {
+		snprintf (buf, sizeof (buf), "gen/f%d.c", i);
+		files[i] = open_func_file (buf);
+	}
+	labels = open_func_file ("gen/labels.c");
+	fprintf (labels, "#include \"../fixups.h\"\n");
+
+	for (i = 0; i < num_bodies; i++)
+		fprintf (all[i]->uses_labels ? labels : files[all[i]->hash % NUM_FUNC_FILES],
+			 "void __F%016llx ()\n%s", all[i]->hash, all[i]->text);
+
+	for (i = 0; i < NUM_FUNC_FILES; i++) fclose (files[i]);
+	fclose (labels);
+}
+
 #define SWAP_COUT	{ f_temp = c_out; c_out = c_out2; c_out2 = f_temp; }
 
 static void output_op (op_t *op, op_t *next);
@@ -175,10 +285,12 @@ void c_begin (const char *src_filename, const char *bin_filename)
 void c_end (const char *src_filename)
 {
 	/* some more crap needs to be added to the top */
-	char c, buf[128];
+	char buf[1024];
 	FILE *f;
 	struct Fixup *fix;
 	struct Label *lab;
+	struct Body **all;
+	int i;
 
 	/* remember to do last pending instruction */
 	next_op_type = OP_NONE;
@@ -196,14 +308,17 @@ void c_end (const char *src_filename)
 		exit (-1);
 	}
 	
-	/* call prototype turds */
-	fix = fix_first;
-	for (; fix != NULL; fix = fix->next) {
-		if (fix->size == C_FUNC) {
-			cout ("void %s ();\n", fix->label);
-			continue;
-		}
+	if (body_tmp) {
+		fclose (body_tmp);
+		remove (BODY_TMP);
 	}
+	all = sorted_bodies ();
+	write_functions (all);
+
+	/* call prototype turds */
+	for (i = 0; i < num_bodies; i++)
+		cout ("void __F%016llx ();\n", all[i]->hash);
+	free (all);
 
 	/* address 'fixups' */
 	fix = fix_first;
@@ -229,27 +344,23 @@ void c_end (const char *src_filename)
 	cout ("#include \"host.h\"\n");
 	cout ("#include \"fixups.h\"\n");
 
-#if 0
-	/* the code we made */
-	snprintf (buf, sizeof (buf), "%s.fn.c", src_filename);
-	if ((f = fopen (buf, "r"))==NULL) {
-		fprintf (stderr, "Error: Cannot open %s for writing.\n", buf);
-		exit (-1);
-	}
-	cout ("#ifdef PART2\n");
-	while ((c = fgetc (f)) != EOF) fputc (c, c_out);
-	fclose (f);
-	remove (buf);
-	cout ("#endif /* PART2 */\n");
-#endif
-
 	snprintf (buf, sizeof (buf), ".%s.c", src_filename);
 	if ((f = fopen (buf, "r"))==NULL) {
 		fprintf (stderr, "Error: Cannot open %s for writing.\n", buf);
 		exit (-1);
 	}
-	while ((c = fgetc (f)) != EOF) fputc (c, c_out);
+	while (fgets (buf, sizeof (buf), f)) {
+		unsigned int adr;
+		/* the calls get the real name of their function */
+		if (strncmp (buf, "\t__F", 4) == 0 && sscanf (buf + 4, "%x", &adr) == 1) {
+			assert (adr < MAX_CALL_ADR && call_body[adr]);
+			cln ("__F%016llx ();", call_body[adr]->hash);
+		} else {
+			fputs (buf, c_out);
+		}
+	}
 	fclose (f);
+	snprintf (buf, sizeof (buf), ".%s.c", src_filename);
 	remove (buf);
 
 	/* and then computed jump table */
@@ -283,7 +394,7 @@ void c_end (const char *src_filename)
 
 	fclose (c_out);
 	
-	printf ("%d functions generated.\n", num_funcs);
+	printf ("%d functions generated, %d different ones.\n", num_funcs, num_bodies);
 }
 
 static int is_immediate (ea_t *ea)
@@ -565,35 +676,40 @@ static void make_funcname (char *buf, int len)
 
 static void c_fnbegin ()
 {
-	char buf[128];
-	char short_name[7];
-	add_fixup (0, C_FUNC, pending_func_name);
-	SWAP_COUT;
-
-	strncpy(short_name, pending_func_name, sizeof(short_name) - 1);
-	short_name[sizeof(short_name) - 1] = '\0';
-
-	snprintf (buf, sizeof (buf), "gen/%s.c", short_name);
-	if ((c_out = fopen (buf, "a"))==NULL) {
-		fprintf (stderr, "Error: Cannot open %s for writing.\n", buf);
+	if (!body_tmp && (body_tmp = fopen (BODY_TMP, "w+")) == NULL) {
+		fprintf (stderr, "Error: Cannot open %s for writing.\n", BODY_TMP);
 		exit (-1);
 	}
-
-	if (!ftell(c_out)) {
-		cout ("#include \"../host.h\"\n");
-		cout ("#include \"../fixups.h\"\n");
-	}
+	rewind (body_tmp);
+	c_out2 = body_tmp;
+	SWAP_COUT;
 
 	num_funcs++;
-	cout ("void %s ()\n", pending_func_name);
 	cout ("{\n");
 }
 
 static void c_fnend ()
 {
+	char text[8192];
+	unsigned int adr;
+	long len;
+
 	cout ("}\n");
-	fclose(c_out);
 	SWAP_COUT;
+
+	/* read back what was just written */
+	len = ftell (body_tmp);
+	assert (len > 0 && len < (long) sizeof (text));
+	rewind (body_tmp);
+	if (fread (text, 1, len, body_tmp) != (size_t) len) {
+		fprintf (stderr, "Error: Cannot read %s.\n", BODY_TMP);
+		exit (-1);
+	}
+	text[len] = '\0';
+
+	sscanf (pending_func_name + 3, "%x", &adr);
+	assert (adr < MAX_CALL_ADR);
+	call_body[adr] = intern_body (text);
 }
 
 #define c_fncall()	\

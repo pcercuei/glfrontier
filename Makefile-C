@@ -41,6 +41,7 @@ as68k/as68k:
 	$(MAKE) -C as68k/
 
 fe2.s.c: as68k/as68k
+	rm -rf gen
 	mkdir -p gen
 	as68k/as68k --output-c fe2.s
 

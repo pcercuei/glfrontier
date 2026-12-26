@@ -47,16 +47,12 @@ endif()
 
 # --- fe2.s -> C, with as68k ----------------------------------------------
 #
-# as68k splits the program into a few hundred gen/__F*.c files whose names
-# depend on the contents of fe2.s, so they cannot be declared as the
-# outputs of a build step. Instead they are generated at configure time,
-# and fe2.s and the as68k sources are configure dependencies: when one of
-# them changes, the next build re-runs CMake, which regenerates them and
-# picks up the new file list.
-#
-# as68k appends to the gen/*.c files, so it always runs in an empty
-# directory; the results are then copied to gen68k/ only where they
-# changed, so that only those get recompiled.
+# as68k is run at configure time, with fe2.s and its own sources as
+# configure dependencies: when one of them changes, the next build re-runs
+# CMake, which generates the C again. It works in a scratch directory, and
+# only the files that changed are copied to gen68k/, so that only those get
+# recompiled: every 68k instruction calls a function in gen/f*.c, named
+# after its contents, so a change to fe2.s only affects a few of them.
 
 set(AS68K_SOURCES
 	${CMAKE_SOURCE_DIR}/as68k/as68k.c
@@ -171,6 +167,14 @@ else()
 endif()
 
 add_executable(frontier ${FRONTIER_SOURCES})
+
+# The 68k program itself is one 3 MB function, little more than calls to
+# those in gen/. Optimizing it takes clang about a minute, for a gain of a
+# millisecond per frame: do not. (gcc -O0 does a much poorer job of it, so
+# let gcc optimize.)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+	set_source_files_properties(${GEN68K_DIR}/fe2.s.c PROPERTIES COMPILE_OPTIONS "-O0")
+endif()
 
 target_include_directories(frontier PRIVATE
 	${CMAKE_SOURCE_DIR}
